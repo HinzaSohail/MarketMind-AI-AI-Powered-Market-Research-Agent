@@ -508,6 +508,16 @@ export function SourcesView({
                         <span>{src.title}</span>
                         <ExternalLink className="w-3 h-3 shrink-0 opacity-60" aria-hidden="true" />
                       </a>
+                      {(src.publishedDate || src.score !== undefined) && (
+                        <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 font-mono tabular-nums">
+                          {[
+                            src.publishedDate || '',
+                            src.score !== undefined ? `Relevance ${Math.round(src.score * 100)}%` : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 pr-4 font-mono text-[11px] text-slate-600 dark:text-slate-300 align-top">
                       {src.domain}

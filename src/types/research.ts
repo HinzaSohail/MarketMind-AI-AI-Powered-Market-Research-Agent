@@ -40,6 +40,8 @@ export interface WebSource {
   queryMatched: string;
   snippet: string;
   reliability: 'Primary' | 'Institutional' | 'Industry' | 'News';
+  score?: number;
+  publishedDate?: string;
 }
 
 export interface RawQueryFinding {

@@ -1,4 +1,10 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { PipelineError } from './errors.ts';
+import {
+  generateStructuredJson,
+  generateText,
+  streamChatCompletion,
+} from './llm.ts';
+import { searchTavily } from './tavily.ts';
 import type {
   BriefingOutput,
   ChatMessage,
@@ -21,106 +27,7 @@ import type {
   WebSource,
 } from '../src/types/research.ts';
 
-export class PipelineError extends Error {
-  status: number;
-  code: string;
-
-  constructor(message: string, status = 500, code = 'PIPELINE_ERROR') {
-    super(message);
-    this.name = 'PipelineError';
-    this.status = status;
-    this.code = code;
-  }
-}
-
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY' || apiKey.trim() === '') {
-    throw new PipelineError(
-      'No LLM API key is configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
-      401,
-      'MISSING_API_KEY'
-    );
-  }
-  return new GoogleGenAI({
-    apiKey: apiKey.trim(),
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-function mapGeminiError(err: unknown): PipelineError {
-  if (err instanceof PipelineError) return err;
-  const msg = err instanceof Error ? err.message : String(err);
-  const lower = msg.toLowerCase();
-
-  if (
-    lower.includes('api_key_invalid') ||
-    lower.includes('permission_denied') ||
-    lower.includes('401') ||
-    lower.includes('403') ||
-    lower.includes('invalid api key')
-  ) {
-    return new PipelineError(
-      'The AI provider rejected the configured API key. Verify GEMINI_API_KEY in Settings > Secrets.',
-      401,
-      'INVALID_API_KEY'
-    );
-  }
-  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
-    return new PipelineError(
-      'Rate limit or quota reached while executing this stage. Please wait a moment and retry.',
-      429,
-      'RATE_LIMIT'
-    );
-  }
-  if (lower.includes('not_found') || lower.includes('404')) {
-    return new PipelineError(
-      'Model endpoint not found. Verify server model configuration.',
-      404,
-      'MODEL_NOT_FOUND'
-    );
-  }
-  return new PipelineError(msg || 'An unexpected error occurred during research execution.', 500, 'UPSTREAM_ERROR');
-}
-
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      const mapped = mapGeminiError(err);
-      const retryable = mapped.status === 429 || mapped.status >= 500;
-      if (!retryable || attempt === maxRetries) {
-        throw mapped;
-      }
-      const delayMs = 900 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-  throw mapGeminiError(lastErr);
-}
-
-function parseJsonSafe<T>(raw: string | undefined, fallbackMsg: string): T {
-  const cleaned = (raw ?? '')
-    .trim()
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/\s*```$/i, '');
-  if (!cleaned) {
-    throw new PipelineError(fallbackMsg, 502, 'EMPTY_MODEL_RESPONSE');
-  }
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    throw new PipelineError(fallbackMsg, 502, 'INVALID_JSON_RESPONSE');
-  }
-}
+export { PipelineError };
 
 export async function runPlannerStage(params: {
   topic: string;
@@ -128,87 +35,68 @@ export async function runPlannerStage(params: {
   focusNotes?: string;
   depth: ResearchDepth;
 }): Promise<PlannerOutput> {
-  const ai = getAiClient();
   const subQuestionCount = params.depth === 'deep' ? 6 : 5;
   const queryCount = params.depth === 'deep' ? 8 : 6;
+  const marketLabel = params.market || 'Global';
 
   const prompt = `Design a focused market & strategic research plan.
 Topic: "${params.topic}"
-Target Market / Geography: "${params.market || 'Global'}"
+Target Market / Geography: "${marketLabel}"
 Additional Focus Notes: "${params.focusNotes || 'None specified'}"
 Research Depth: ${params.depth}
 
-Produce:
-1. A concise 1-2 sentence objective and 1-sentence scopeSummary.
-2. Exactly ${subQuestionCount} high-value sub-questions spanning distinct analytical dimensions (Market Sizing, Policy & Regulation, Competitive Landscape, Infrastructure & Supply Chain, Economics & Adoption, Risks & Outlook).
-3. Exactly ${queryCount} concrete, search-engine-ready web search queries specifically tailored to the target market "${params.market || 'Global'}" and recent 2024-2026 developments.`;
-
-  return withRetry(async () => {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are a senior market intelligence strategist. Output crisp, non-generic research plans tailored to the exact geography and industry.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            objective: { type: Type.STRING },
-            scopeSummary: { type: Type.STRING },
-            subQuestions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  dimension: { type: Type.STRING },
-                  question: { type: Type.STRING },
-                  priority: { type: Type.STRING },
-                },
-                required: ['id', 'dimension', 'question', 'priority'],
-              },
-            },
-            searchQueries: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  query: { type: Type.STRING },
-                  targetDimension: { type: Type.STRING },
-                  rationale: { type: Type.STRING },
-                },
-                required: ['id', 'query', 'targetDimension', 'rationale'],
-              },
-            },
-          },
-          required: ['objective', 'scopeSummary', 'subQuestions', 'searchQueries'],
-        },
-      },
-    });
-
-    const parsed = parseJsonSafe<PlannerOutput>(
-      response.text,
-      'Planner returned an unreadable structure.'
-    );
-    return {
-      ...parsed,
-      subQuestions: (parsed.subQuestions ?? []).map((q, idx) => ({
-        ...q,
-        id: q.id || `sq-${idx + 1}`,
-        priority: q.priority === 'High' ? 'High' : 'Medium',
-      })),
-      searchQueries: (parsed.searchQueries ?? []).map((q, idx) => ({
-        ...q,
-        id: q.id || `q-${idx + 1}`,
-      })),
-    };
-  });
+Produce a JSON object with this exact shape:
+{
+  "objective": "1-2 sentence strategic research objective",
+  "scopeSummary": "1 sentence defining market boundaries and timeframe",
+  "subQuestions": [
+    {
+      "id": "sq-1",
+      "dimension": "One of: Market Sizing | Policy & Regulation | Competitive Landscape | Infrastructure & Supply Chain | Economics & Adoption | Risks & Outlook",
+      "question": "Specific analytical question tailored to ${marketLabel}",
+      "priority": "High" | "Medium"
+    }
+  ],
+  "searchQueries": [
+    {
+      "id": "q-1",
+      "query": "Concrete search-engine-ready web query tailored to ${marketLabel} (2024-2026)",
+      "targetDimension": "Matching analytical dimension",
+      "rationale": "Short rationale for why this query matters"
+    }
+  ]
 }
 
-function classifySourceReliability(domainOrTitle: string): WebSource['reliability'] {
+Requirements:
+- subQuestions must contain EXACTLY ${subQuestionCount} items spanning the analytical dimensions above.
+- searchQueries must contain EXACTLY ${queryCount} concrete web search queries tailored specifically to "${marketLabel}" and recent 2024-2026 developments.`;
+
+  const parsed = await generateStructuredJson<PlannerOutput>({
+    systemInstruction:
+      'You are a senior market intelligence strategist. Output crisp, non-generic research plans tailored to the exact geography and industry.',
+    prompt,
+    fallbackMsg: 'Planner returned an unreadable structure.',
+  });
+
+  return {
+    objective: parsed.objective || `Analyze ${params.topic} in ${marketLabel}.`,
+    scopeSummary: parsed.scopeSummary || `Focused market study for ${marketLabel}.`,
+    subQuestions: (parsed.subQuestions ?? []).slice(0, subQuestionCount).map((q, idx) => ({
+      id: q.id || `sq-${idx + 1}`,
+      dimension: q.dimension || 'Market Sizing',
+      question: q.question,
+      priority: q.priority === 'High' ? 'High' : 'Medium',
+    })),
+    searchQueries: (parsed.searchQueries ?? []).slice(0, queryCount).map((q, idx) => ({
+      id: q.id || `q-${idx + 1}`,
+      query: q.query,
+      targetDimension: q.targetDimension || 'Market Sizing',
+      rationale: q.rationale || '',
+    })),
+  };
+}
+
+export function classifySourceReliability(domainOrTitle: string): WebSource['reliability'] {
   const lower = domainOrTitle.toLowerCase();
   if (
     lower.includes('.gov') ||
@@ -255,19 +143,7 @@ function classifySourceReliability(domainOrTitle: string): WebSource['reliabilit
   return 'Industry';
 }
 
-function extractDomain(url: string, title: string): string {
-  try {
-    const host = new URL(url).hostname.replace(/^www\./, '');
-    if (host.includes('vertexaisearch.cloud.google.com') && title.includes('.')) {
-      return title.replace(/^www\./, '').split('/')[0];
-    }
-    return host;
-  } catch {
-    return title || 'web-source';
-  }
-}
-
-function normalizeDomainPattern(raw: string): string {
+export function normalizeDomainPattern(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
@@ -278,7 +154,7 @@ function normalizeDomainPattern(raw: string): string {
     .trim();
 }
 
-function matchesDomainRule(domain: string, ruleList: string[]): boolean {
+export function matchesDomainRule(domain: string, ruleList: string[]): boolean {
   const cleanDomain = normalizeDomainPattern(domain);
   return ruleList.some((rule) => {
     const cleanRule = normalizeDomainPattern(rule);
@@ -294,9 +170,9 @@ export async function runWebResearchStage(params: {
   planner: PlannerOutput;
   domainRules?: DomainRules;
 }): Promise<WebResearchOutput> {
-  const ai = getAiClient();
   const maxQueries = params.depth === 'deep' ? 6 : 4;
   const queriesToRun = params.planner.searchQueries.slice(0, maxQueries);
+  const marketLabel = params.market || 'Global';
 
   const whitelist = (params.domainRules?.whitelist ?? [])
     .map(normalizeDomainPattern)
@@ -309,101 +185,114 @@ export async function runWebResearchStage(params: {
   const rawFindings: RawQueryFinding[] = [];
   let filteredOutCount = 0;
 
-  const siteFilterHint =
-    whitelist.length > 0 && whitelist.length <= 4
-      ? ` (${whitelist.map((d) => `site:${d}`).join(' OR ')})`
-      : '';
-  const excludeHint =
-    blacklist.length > 0 && blacklist.length <= 5
-      ? ` ${blacklist.map((d) => `-site:${d}`).join(' ')}`
-      : '';
-
-  const domainDirective = [
-    whitelist.length > 0
-      ? `Prioritize and restrict evidence to these preferred domains: ${whitelist.join(', ')}.`
-      : '',
-    blacklist.length > 0
-      ? `Strictly exclude and ignore information from: ${blacklist.join(', ')}.`
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
-
   const executeQuery = async (planItem: { query: string; targetDimension: string }) => {
-    const effectiveQuery = `${planItem.query}${siteFilterHint}${excludeHint}`.trim();
+    const tavilyResults = await searchTavily({
+      query: planItem.query,
+      maxResults: params.depth === 'deep' ? 6 : 5,
+      searchDepth: params.depth === 'deep' ? 'advanced' : 'basic',
+      includeDomains: whitelist.length > 0 ? whitelist : undefined,
+      excludeDomains: blacklist.length > 0 ? blacklist : undefined,
+    });
 
-    return withRetry(async () => {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `Perform live web research on the following query for a market intelligence brief on "${params.topic}" in "${params.market || 'Global'}".
-Search Query: ${effectiveQuery}
-Analytical Dimension: ${planItem.targetDimension}
-${domainDirective ? `Source Constraints: ${domainDirective}\n` : ''}
-Provide a concise, fact-dense factual summary (120-180 words) citing concrete statistics, dates, companies, policies, and market figures directly observed from web search results. Avoid vague generalities.`,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      });
+    const matchedSourcesForQuery: WebSource[] = [];
+    const matchedIndices: number[] = [];
 
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-      const matchedIndices: number[] = [];
-
-      for (const chunk of chunks) {
-        const uri = chunk.web?.uri;
-        const title = chunk.web?.title || 'Web Source';
-        if (!uri) continue;
-
-        const key = uri.trim();
-        const domain = extractDomain(key, title);
-
-        if (blacklist.length > 0 && matchesDomainRule(domain, blacklist)) {
-          filteredOutCount += 1;
-          continue;
-        }
-        if (whitelist.length > 0 && !matchesDomainRule(domain, whitelist)) {
-          filteredOutCount += 1;
-          continue;
-        }
-
-        let existing = sourcesMap.get(key);
-        if (!existing) {
-          const nextIndex = sourcesMap.size + 1;
-          existing = {
-            id: `src-${nextIndex}`,
-            index: nextIndex,
-            title: title === domain ? `${domain} — ${planItem.targetDimension}` : title,
-            url: key,
-            domain,
-            queryMatched: planItem.query,
-            snippet: (response.text ?? '').slice(0, 220).replace(/\s+/g, ' ').trim() + '...',
-            reliability: classifySourceReliability(`${domain} ${title}`),
-          };
-          sourcesMap.set(key, existing);
-        }
-        if (!matchedIndices.includes(existing.index)) {
-          matchedIndices.push(existing.index);
-        }
+    for (const item of tavilyResults) {
+      if (blacklist.length > 0 && matchesDomainRule(item.domain, blacklist)) {
+        filteredOutCount += 1;
+        continue;
+      }
+      if (whitelist.length > 0 && !matchesDomainRule(item.domain, whitelist)) {
+        filteredOutCount += 1;
+        continue;
       }
 
+      const key = item.url.trim();
+      let existing = sourcesMap.get(key);
+      if (!existing) {
+        const nextIndex = sourcesMap.size + 1;
+        existing = {
+          id: `src-${nextIndex}`,
+          index: nextIndex,
+          title: item.title || `${item.domain} — ${planItem.targetDimension}`,
+          url: key,
+          domain: item.domain,
+          queryMatched: planItem.query,
+          snippet: item.content.slice(0, 260) + (item.content.length > 260 ? '...' : ''),
+          reliability: classifySourceReliability(`${item.domain} ${item.title}`),
+          score: item.score,
+          publishedDate: item.publishedDate,
+        };
+        sourcesMap.set(key, existing);
+      }
+
+      if (!matchedIndices.includes(existing.index)) {
+        matchedIndices.push(existing.index);
+        matchedSourcesForQuery.push(existing);
+      }
+    }
+
+    if (matchedSourcesForQuery.length === 0) {
       rawFindings.push({
         query: planItem.query,
         dimension: planItem.targetDimension,
-        summary: (response.text ?? '').trim(),
-        sourceIndices: matchedIndices,
+        summary: 'No sources matched this query after applying active domain rules.',
+        sourceIndices: [],
       });
+      return;
+    }
+
+    const evidenceBlock = matchedSourcesForQuery
+      .map((src, i) => {
+        const original = tavilyResults.find((r) => r.url.trim() === src.url);
+        const dateNote = src.publishedDate ? ` | Published: ${src.publishedDate}` : '';
+        const scoreNote = src.score !== undefined ? ` | Relevance: ${src.score}` : '';
+        return `[${src.index}] ${src.title} (${src.domain}${dateNote}${scoreNote})\nExcerpt ${i + 1}: ${original?.content || src.snippet}`;
+      })
+      .join('\n\n');
+
+    const summary = await generateText({
+      systemInstruction:
+        'You are a factual market research analyst. Summarize ONLY the evidence present in the provided Tavily search excerpts. Never invent numbers, dates, or claims not stated in the excerpts. Cite sources inline as [1], [2], etc.',
+      prompt: `Topic: "${params.topic}" (${marketLabel})
+Analytical Dimension: ${planItem.targetDimension}
+Search Query: ${planItem.query}
+
+Retrieved Tavily Search Results:
+${evidenceBlock}
+
+Write a concise, fact-dense factual summary (120-180 words) capturing concrete figures, dates, companies, policies, and findings directly from the retrieved excerpts above, citing the matching [index] tags.`,
+      temperature: 0.15,
+      maxTokens: 600,
+    });
+
+    rawFindings.push({
+      query: planItem.query,
+      dimension: planItem.targetDimension,
+      summary,
+      sourceIndices: matchedIndices,
     });
   };
 
-  // Run in parallel batches of 3 to stay fast and respect rate limits
-  for (let i = 0; i < queriesToRun.length; i += 3) {
-    const batch = queriesToRun.slice(i, i + 3);
+  // Run in controlled batches of 2 to respect Tavily & Groq concurrency cleanly
+  for (let i = 0; i < queriesToRun.length; i += 2) {
+    const batch = queriesToRun.slice(i, i + 2);
     await Promise.all(batch.map((item) => executeQuery(item)));
   }
 
+  const collectedSources = Array.from(sourcesMap.values());
+  if (collectedSources.length === 0) {
+    throw new PipelineError(
+      'Tavily search returned no usable sources matching your queries and domain rules. Try relaxing domain filters or broadening the query.',
+      404,
+      'NO_SEARCH_RESULTS'
+    );
+  }
+
   return {
-    provider: 'Live Web Search Grounding',
+    provider: 'Tavily Web Search',
     queriesExecuted: queriesToRun.length,
-    sources: Array.from(sourcesMap.values()),
+    sources: collectedSources,
     rawFindings,
     filteredOutCount,
     appliedDomainRules:
@@ -418,10 +307,19 @@ export async function runVerificationStage(params: {
   market: string;
   webResearch: WebResearchOutput;
 }): Promise<VerificationOutput> {
-  const ai = getAiClient();
   const sourceCatalog = params.webResearch.sources
-    .map((s) => `[${s.index}] ${s.title} (${s.domain})`)
+    .map((s) => {
+      const extras = [
+        s.reliability,
+        s.publishedDate ? `Date: ${s.publishedDate}` : '',
+        s.score !== undefined ? `Tavily score: ${s.score}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      return `[${s.index}] ${s.title} (${s.domain}) — ${extras}`;
+    })
     .join('\n');
+
   const findingsText = params.webResearch.rawFindings
     .map(
       (f) =>
@@ -429,7 +327,7 @@ export async function runVerificationStage(params: {
     )
     .join('\n\n');
 
-  const prompt = `Audit and extract verified quantitative facts, verifiable claims, and source credibility/domain authority evaluations from the following web research findings on "${params.topic}" (${params.market || 'Global'}).
+  const prompt = `Audit and extract verified quantitative facts, verifiable claims, and source credibility/domain authority evaluations strictly from the following Tavily web research findings on "${params.topic}" (${params.market || 'Global'}).
 
 Available Sources:
 ${sourceCatalog || 'No external URLs returned; inspect findings carefully.'}
@@ -437,154 +335,132 @@ ${sourceCatalog || 'No external URLs returned; inspect findings carefully.'}
 Findings:
 ${findingsText}
 
-Extract:
-1. 6 to 8 concrete quantitative metrics (market size, growth rates, unit sales, tariffs, subsidies, investment sums, targets) with exact value, unitOrContext, timeframe, sourceIndex (1-based index from Available Sources, or 1 if general), and confidence ('Verified' | 'Corroborated' | 'Single Source').
-2. 5 to 6 key factual claims with verification status ('Verified' | 'Partial' | 'Uncorroborated'), sourceIndices, and a short audit note.
-3. 2 to 3 honest dataGaps where public data is limited, outdated, or conflicting.
-4. sourceAudits: For each source in Available Sources (by sourceIndex), assign an honest credibilityScore (0-100 based on primary/institutional rigor, citations, and objectivity) and domainAuthority (0-100 estimated web domain authority for that publication/institution).`;
+Return a JSON object with this exact structure:
+{
+  "metrics": [
+    {
+      "label": "Metric name",
+      "value": "Exact reported figure",
+      "unitOrContext": "Units and brief scope",
+      "timeframe": "Reported year or period",
+      "sourceIndex": 1,
+      "confidence": "Verified" | "Corroborated" | "Single Source"
+    }
+  ],
+  "verifiedClaims": [
+    {
+      "claim": "Specific factual claim found in the sources",
+      "status": "Verified" | "Partial" | "Uncorroborated",
+      "sourceIndices": [1],
+      "note": "Short audit note distinguishing source-backed evidence vs inferred context"
+    }
+  ],
+  "dataGaps": [
+    "Explicit missing data or conflicting figure observed across sources"
+  ],
+  "sourceAudits": [
+    {
+      "sourceIndex": 1,
+      "credibilityScore": 85,
+      "domainAuthority": 80
+    }
+  ]
+}
 
-  return withRetry(async () => {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are an institutional fact-checker and financial data analyst. Never invent numbers not present in the findings.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            metrics: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  label: { type: Type.STRING },
-                  value: { type: Type.STRING },
-                  unitOrContext: { type: Type.STRING },
-                  timeframe: { type: Type.STRING },
-                  sourceIndex: { type: Type.INTEGER },
-                  confidence: { type: Type.STRING },
-                },
-                required: ['label', 'value', 'unitOrContext', 'timeframe', 'sourceIndex', 'confidence'],
-              },
-            },
-            verifiedClaims: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  claim: { type: Type.STRING },
-                  status: { type: Type.STRING },
-                  sourceIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
-                  note: { type: Type.STRING },
-                },
-                required: ['claim', 'status', 'sourceIndices', 'note'],
-              },
-            },
-            dataGaps: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            sourceAudits: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  sourceIndex: { type: Type.INTEGER },
-                  credibilityScore: { type: Type.INTEGER },
-                  domainAuthority: { type: Type.INTEGER },
-                },
-                required: ['sourceIndex', 'credibilityScore', 'domainAuthority'],
-              },
-            },
-          },
-          required: ['metrics', 'verifiedClaims', 'dataGaps', 'sourceAudits'],
-        },
-      },
-    });
+Rules:
+- Extract 6 to 8 quantitative metrics strictly observed in the findings above. NEVER invent numbers.
+- Extract 5 to 6 key factual claims with honest verification status and sourceIndices.
+- Identify 2 to 3 honest dataGaps where public data is limited, outdated, or missing.
+- Provide sourceAudits for EVERY source index in Available Sources (credibilityScore 0-100 and domainAuthority 0-100).`;
 
-    const parsed = parseJsonSafe<{
-      metrics: VerificationOutput['metrics'];
-      verifiedClaims: VerificationOutput['verifiedClaims'];
-      dataGaps: string[];
-      sourceAudits?: { sourceIndex: number; credibilityScore: number; domainAuthority: number }[];
-    }>(response.text, 'Verification stage failed to produce structured output.');
+  const parsed = await generateStructuredJson<{
+    metrics: VerificationOutput['metrics'];
+    verifiedClaims: VerificationOutput['verifiedClaims'];
+    dataGaps: string[];
+    sourceAudits?: { sourceIndex: number; credibilityScore: number; domainAuthority: number }[];
+  }>({
+    systemInstruction:
+      'You are an institutional fact-checker and financial data auditor. Analyze ONLY the Tavily sources and findings supplied. Clearly distinguish source-verified facts from inferred analysis and missing data. Never invent figures.',
+    prompt,
+    fallbackMsg: 'Verification stage failed to produce structured output.',
+  });
 
-    const verifiedClaims = (parsed.verifiedClaims ?? []).map((c) => ({
-      ...c,
-      status:
-        c.status === 'Verified' || c.status === 'Partial' ? c.status : ('Uncorroborated' as const),
-    }));
+  const verifiedClaims = (parsed.verifiedClaims ?? []).map((c) => ({
+    ...c,
+    sourceIndices: Array.isArray(c.sourceIndices) ? c.sourceIndices : [],
+    status:
+      c.status === 'Verified' || c.status === 'Partial' ? c.status : ('Uncorroborated' as const),
+  }));
 
-    const metrics = (parsed.metrics ?? []).map((m) => ({
-      ...m,
-      confidence:
-        m.confidence === 'Verified' || m.confidence === 'Corroborated'
-          ? m.confidence
-          : ('Single Source' as const),
-    }));
+  const metrics = (parsed.metrics ?? []).map((m) => ({
+    ...m,
+    sourceIndex: typeof m.sourceIndex === 'number' ? m.sourceIndex : 1,
+    confidence:
+      m.confidence === 'Verified' || m.confidence === 'Corroborated'
+        ? m.confidence
+        : ('Single Source' as const),
+  }));
 
-    const defaultScoresByReliability: Record<WebSource['reliability'], { cred: number; da: number }> = {
-      Institutional: { cred: 90, da: 84 },
-      Primary: { cred: 85, da: 78 },
-      News: { cred: 75, da: 76 },
-      Industry: { cred: 69, da: 62 },
-    };
+  const defaultScoresByReliability: Record<WebSource['reliability'], { cred: number; da: number }> = {
+    Institutional: { cred: 90, da: 84 },
+    Primary: { cred: 85, da: 78 },
+    News: { cred: 75, da: 76 },
+    Industry: { cred: 69, da: 62 },
+  };
 
-    const rawAuditMap = new Map<number, { credibilityScore: number; domainAuthority: number }>();
-    for (const item of parsed.sourceAudits ?? []) {
+  const rawAuditMap = new Map<number, { credibilityScore: number; domainAuthority: number }>();
+  for (const item of parsed.sourceAudits ?? []) {
+    if (typeof item.sourceIndex === 'number') {
       rawAuditMap.set(item.sourceIndex, {
         credibilityScore: Math.min(100, Math.max(20, Math.round(item.credibilityScore))),
         domainAuthority: Math.min(100, Math.max(15, Math.round(item.domainAuthority))),
       });
     }
+  }
 
-    const sourceAudits: SourceAudit[] = params.webResearch.sources.map((src) => {
-      const scored = rawAuditMap.get(src.index);
-      const fallback = defaultScoresByReliability[src.reliability];
-      const supportCount =
-        verifiedClaims.filter((c) => c.sourceIndices.includes(src.index)).length +
-        metrics.filter((m) => m.sourceIndex === src.index).length;
-      return {
-        sourceIndex: src.index,
-        domain: src.domain,
-        reliability: src.reliability,
-        credibilityScore: scored?.credibilityScore ?? fallback.cred,
-        domainAuthority: scored?.domainAuthority ?? fallback.da,
-        claimSupportCount: supportCount,
-      };
-    });
-
-    const buckets: { tier: string; range: string; filter: (s: number) => boolean }[] = [
-      { tier: 'High', range: '80–100', filter: (s) => s >= 80 },
-      { tier: 'Moderate', range: '60–79', filter: (s) => s >= 60 && s < 80 },
-      { tier: 'Limited', range: '<60', filter: (s) => s < 60 },
-    ];
-
-    const credibilityDistribution: CredibilityBucket[] = buckets.map((b) => {
-      const matched = sourceAudits.filter((a) => b.filter(a.credibilityScore));
-      const avgScore =
-        matched.length > 0
-          ? Math.round(matched.reduce((sum, a) => sum + a.credibilityScore, 0) / matched.length)
-          : 0;
-      return {
-        tier: b.tier,
-        range: b.range,
-        count: matched.length,
-        avgScore,
-      };
-    });
-
+  const sourceAudits: SourceAudit[] = params.webResearch.sources.map((src) => {
+    const scored = rawAuditMap.get(src.index);
+    const fallback = defaultScoresByReliability[src.reliability];
+    const supportCount =
+      verifiedClaims.filter((c) => c.sourceIndices.includes(src.index)).length +
+      metrics.filter((m) => m.sourceIndex === src.index).length;
     return {
-      metrics,
-      verifiedClaims,
-      dataGaps: parsed.dataGaps ?? [],
-      sourceAudits,
-      credibilityDistribution,
+      sourceIndex: src.index,
+      domain: src.domain,
+      reliability: src.reliability,
+      credibilityScore: scored?.credibilityScore ?? fallback.cred,
+      domainAuthority: scored?.domainAuthority ?? fallback.da,
+      claimSupportCount: supportCount,
     };
   });
+
+  const buckets: { tier: string; range: string; filter: (s: number) => boolean }[] = [
+    { tier: 'High', range: '80–100', filter: (s) => s >= 80 },
+    { tier: 'Moderate', range: '60–79', filter: (s) => s >= 60 && s < 80 },
+    { tier: 'Limited', range: '<60', filter: (s) => s < 60 },
+  ];
+
+  const credibilityDistribution: CredibilityBucket[] = buckets.map((b) => {
+    const matched = sourceAudits.filter((a) => b.filter(a.credibilityScore));
+    const avgScore =
+      matched.length > 0
+        ? Math.round(matched.reduce((sum, a) => sum + a.credibilityScore, 0) / matched.length)
+        : 0;
+    return {
+      tier: b.tier,
+      range: b.range,
+      count: matched.length,
+      avgScore,
+    };
+  });
+
+  return {
+    metrics,
+    verifiedClaims,
+    dataGaps: parsed.dataGaps ?? [],
+    sourceAudits,
+    credibilityDistribution,
+  };
 }
 
 export async function runSynthesisStage(params: {
@@ -593,8 +469,7 @@ export async function runSynthesisStage(params: {
   webResearch: WebResearchOutput;
   verification: VerificationOutput;
 }): Promise<SynthesisOutput> {
-  const ai = getAiClient();
-  const prompt = `Synthesize the verified market intelligence for "${params.topic}" in "${params.market || 'Global'}".
+  const prompt = `Synthesize the verified market intelligence for "${params.topic}" in "${params.market || 'Global'}" using ONLY the provided verification and Tavily research context.
 
 Verified Metrics:
 ${JSON.stringify(params.verification.metrics)}
@@ -605,88 +480,66 @@ ${JSON.stringify(params.verification.verifiedClaims)}
 Raw Research Context:
 ${params.webResearch.rawFindings.map((f) => `[${f.dimension}] ${f.summary}`).join('\n\n')}
 
-Produce:
-1. 4 key marketDrivers (title, impact: 'High'|'Medium', concise 2-sentence description, sourceIndices).
-2. 4 barriersAndRisks (title, severity: 'High'|'Medium', concise 2-sentence description, sourceIndices).
-3. 4 to 6 competitiveLandscape participants (name, category, positioning, keyMove, sourceIndices).
-4. A concise 3-4 sentence policyEnvironment summary.`;
+Return a JSON object with this exact shape:
+{
+  "marketDrivers": [
+    {
+      "title": "Driver title (highlight market opportunities & catalysts)",
+      "impact": "High" | "Medium",
+      "description": "Concise 2-sentence explanation grounded in the evidence",
+      "sourceIndices": [1, 2]
+    }
+  ],
+  "barriersAndRisks": [
+    {
+      "title": "Barrier or risk title",
+      "severity": "High" | "Medium",
+      "description": "Concise 2-sentence explanation grounded in the evidence",
+      "sourceIndices": [1]
+    }
+  ],
+  "competitiveLandscape": [
+    {
+      "name": "Company or entity name",
+      "category": "Segment / category",
+      "positioning": "Market positioning summary",
+      "keyMove": "Notable recent strategic move grounded in sources",
+      "sourceIndices": [1]
+    }
+  ],
+  "policyEnvironment": "Concise 3-4 sentence summary covering regulatory policy environment and strategic implications."
+}
 
-  return withRetry(async () => {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are a principal industry analyst synthesizing competitive dynamics, policy frameworks, and adoption catalysts.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            marketDrivers: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  impact: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                  sourceIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
-                },
-                required: ['title', 'impact', 'description', 'sourceIndices'],
-              },
-            },
-            barriersAndRisks: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  title: { type: Type.STRING },
-                  severity: { type: Type.STRING },
-                  description: { type: Type.STRING },
-                  sourceIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
-                },
-                required: ['title', 'severity', 'description', 'sourceIndices'],
-              },
-            },
-            competitiveLandscape: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  category: { type: Type.STRING },
-                  positioning: { type: Type.STRING },
-                  keyMove: { type: Type.STRING },
-                  sourceIndices: { type: Type.ARRAY, items: { type: Type.INTEGER } },
-                },
-                required: ['name', 'category', 'positioning', 'keyMove', 'sourceIndices'],
-              },
-            },
-            policyEnvironment: { type: Type.STRING },
-          },
-          required: ['marketDrivers', 'barriersAndRisks', 'competitiveLandscape', 'policyEnvironment'],
-        },
-      },
-    });
+Requirements:
+- Exactly 4 marketDrivers (capturing key growth drivers and market opportunities).
+- Exactly 4 barriersAndRisks.
+- 4 to 6 competitiveLandscape participants.
+- All sourceIndices must reference real source indices from the research context.`;
 
-    const parsed = parseJsonSafe<SynthesisOutput>(
-      response.text,
-      'Synthesis stage failed to structure findings.'
-    );
-    return {
-      marketDrivers: (parsed.marketDrivers ?? []).map((d) => ({
-        ...d,
-        impact: d.impact === 'High' ? 'High' : 'Medium',
-      })),
-      barriersAndRisks: (parsed.barriersAndRisks ?? []).map((b) => ({
-        ...b,
-        severity: b.severity === 'High' ? 'High' : 'Medium',
-      })),
-      competitiveLandscape: parsed.competitiveLandscape ?? [],
-      policyEnvironment: parsed.policyEnvironment ?? '',
-    };
+  const parsed = await generateStructuredJson<SynthesisOutput>({
+    systemInstruction:
+      'You are a principal industry analyst synthesizing competitive dynamics, policy frameworks, market opportunities, and strategic implications strictly from supplied research.',
+    prompt,
+    fallbackMsg: 'Synthesis stage failed to structure findings.',
   });
+
+  return {
+    marketDrivers: (parsed.marketDrivers ?? []).map((d) => ({
+      ...d,
+      impact: d.impact === 'High' ? 'High' : 'Medium',
+      sourceIndices: Array.isArray(d.sourceIndices) ? d.sourceIndices : [],
+    })),
+    barriersAndRisks: (parsed.barriersAndRisks ?? []).map((b) => ({
+      ...b,
+      severity: b.severity === 'High' ? 'High' : 'Medium',
+      sourceIndices: Array.isArray(b.sourceIndices) ? b.sourceIndices : [],
+    })),
+    competitiveLandscape: (parsed.competitiveLandscape ?? []).map((p) => ({
+      ...p,
+      sourceIndices: Array.isArray(p.sourceIndices) ? p.sourceIndices : [],
+    })),
+    policyEnvironment: parsed.policyEnvironment ?? '',
+  };
 }
 
 export async function runDraftingStage(params: {
@@ -697,10 +550,9 @@ export async function runDraftingStage(params: {
   verification: VerificationOutput;
   synthesis: SynthesisOutput;
 }): Promise<DraftingOutput> {
-  const ai = getAiClient();
   const maxSourceIdx = Math.max(1, params.webResearch.sources.length);
 
-  const prompt = `Draft a structured, publication-grade market intelligence report on "${params.topic}" (${params.market || 'Global'}).
+  const prompt = `Draft a structured, publication-grade market intelligence report on "${params.topic}" (${params.market || 'Global'}) based strictly on the verified research below.
 
 Objective: ${params.planner.objective}
 Verified Metrics: ${JSON.stringify(params.verification.metrics)}
@@ -710,8 +562,26 @@ Barriers: ${JSON.stringify(params.synthesis.barriersAndRisks)}
 Competitive Landscape: ${JSON.stringify(params.synthesis.competitiveLandscape)}
 Data Gaps: ${JSON.stringify(params.verification.dataGaps)}
 
+Return a JSON object with this exact shape:
+{
+  "headline": "Authoritative publication headline",
+  "subtitle": "Crisp 1-sentence subtitle",
+  "sections": [
+    {
+      "id": "sec-1",
+      "number": "01",
+      "title": "Market Overview & Trajectory",
+      "content": "Two crisp analytical paragraphs separated by \\n\\n with inline citations like [1], [2].",
+      "keyTakeaway": "1-sentence key takeaway.",
+      "tableData": {
+        "headers": ["Indicator", "Value", "Context"],
+        "rows": [["...", "...", "..."]]
+      }
+    }
+  ]
+}
+
 Rules:
-- Generate an authoritative headline and 1-sentence subtitle.
 - Write 5 distinct sections numbered "01" through "05":
   01: Market Overview & Trajectory
   02: Regulatory & Policy Framework
@@ -719,79 +589,38 @@ Rules:
   04: Adoption Economics & Infrastructure
   05: Structural Risks & Outlook
 - Use inline numeric citations like [1], [2] referencing source indices between 1 and ${maxSourceIdx}.
-- Include a structured tableData (headers + 3-5 rows) on Section 03 (Competitive Matrix) and Section 01 or 02 (Key Market Indicators / Policy Milestones). For sections without tables, omit tableData or leave headers empty.
-- Each section should have 2 crisp, well-written analytical paragraphs and a 1-sentence keyTakeaway.`;
+- Include a structured tableData (headers + 3-5 rows) on Section 03 (Competitive Matrix) and Section 01 or 02 (Key Market Indicators / Policy Milestones). Omit tableData on other sections.
+- Each section must have 2 well-written analytical paragraphs and a 1-sentence keyTakeaway.`;
 
-  return withRetry(async () => {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are a lead editor at an institutional market research firm. Write crisp, analytical, citation-backed prose with zero fluff.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            headline: { type: Type.STRING },
-            subtitle: { type: Type.STRING },
-            sections: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  number: { type: Type.STRING },
-                  title: { type: Type.STRING },
-                  content: { type: Type.STRING },
-                  keyTakeaway: { type: Type.STRING },
-                  tableData: {
-                    type: Type.OBJECT,
-                    properties: {
-                      headers: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      rows: {
-                        type: Type.ARRAY,
-                        items: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      },
-                    },
-                  },
-                },
-                required: ['id', 'number', 'title', 'content', 'keyTakeaway'],
-              },
-            },
-          },
-          required: ['headline', 'subtitle', 'sections'],
-        },
-      },
-    });
-
-    const parsed = parseJsonSafe<Omit<DraftingOutput, 'wordCount'>>(
-      response.text,
-      'Report drafting returned an invalid response.'
-    );
-    const sections = (parsed.sections ?? []).map((sec, idx) => ({
-      ...sec,
-      id: sec.id || `sec-${idx + 1}`,
-      number: sec.number || String(idx + 1).padStart(2, '0'),
-      tableData:
-        sec.tableData && sec.tableData.headers?.length > 0 && sec.tableData.rows?.length > 0
-          ? sec.tableData
-          : undefined,
-    }));
-
-    const wordCount = sections.reduce(
-      (acc, s) => acc + `${s.title} ${s.content} ${s.keyTakeaway}`.split(/\s+/).filter(Boolean).length,
-      0
-    );
-
-    return {
-      headline: parsed.headline,
-      subtitle: parsed.subtitle,
-      sections,
-      wordCount,
-    };
+  const parsed = await generateStructuredJson<Omit<DraftingOutput, 'wordCount'>>({
+    systemInstruction:
+      'You are a lead editor at an institutional market research firm. Write crisp, analytical, citation-backed prose with zero fluff.',
+    prompt,
+    fallbackMsg: 'Report drafting returned an invalid response.',
+    maxTokens: 6000,
   });
+
+  const sections = (parsed.sections ?? []).map((sec, idx) => ({
+    ...sec,
+    id: sec.id || `sec-${idx + 1}`,
+    number: sec.number || String(idx + 1).padStart(2, '0'),
+    tableData:
+      sec.tableData && sec.tableData.headers?.length > 0 && sec.tableData.rows?.length > 0
+        ? sec.tableData
+        : undefined,
+  }));
+
+  const wordCount = sections.reduce(
+    (acc, s) => acc + `${s.title} ${s.content} ${s.keyTakeaway}`.split(/\s+/).filter(Boolean).length,
+    0
+  );
+
+  return {
+    headline: parsed.headline || params.topic,
+    subtitle: parsed.subtitle || params.planner.scopeSummary,
+    sections,
+    wordCount,
+  };
 }
 
 export async function runBriefingStage(params: {
@@ -802,7 +631,6 @@ export async function runBriefingStage(params: {
   synthesis: SynthesisOutput;
   drafting: DraftingOutput;
 }): Promise<BriefingOutput> {
-  const ai = getAiClient();
   const prompt = `Create the final executive briefing for "${params.topic}" (${params.market || 'Global'}).
 
 Headline: ${params.drafting.headline}
@@ -811,84 +639,60 @@ Drivers: ${JSON.stringify(params.synthesis.marketDrivers)}
 Barriers: ${JSON.stringify(params.synthesis.barriersAndRisks)}
 Sources Collected: ${params.webResearch.sources.length}
 
-Produce:
-1. executiveSummary: 3-4 crisp sentences summarizing the single most important strategic conclusion.
-2. headlineStats: 4 grounded key indicators (label, short crisp value, deltaOrContext). Use strictly real figures from Verified Metrics or verified counts (never invent scores).
-3. strategicRecommendations: 3 concrete recommendations spanning 'Immediate', 'Near-Term', and 'Long-Term' horizons (action + rationale).
-4. chartData: 4 to 6 numeric data points suitable for a horizontal comparison bar chart derived strictly from the research coverage across analytical dimensions (e.g., number of verified claims/sources or comparable numeric benchmarks found in the research—ensure all items share the same unit like "Sources" or "%" or "Units").`;
+Return a JSON object with this exact shape:
+{
+  "executiveSummary": "3-4 crisp sentences summarizing the single most important strategic conclusion.",
+  "headlineStats": [
+    {
+      "label": "Indicator label",
+      "value": "Exact figure from verified metrics or source count",
+      "deltaOrContext": "Timeframe or context"
+    }
+  ],
+  "strategicRecommendations": [
+    {
+      "horizon": "Immediate" | "Near-Term" | "Long-Term",
+      "action": "Concrete strategic action",
+      "rationale": "Research-backed rationale"
+    }
+  ],
+  "chartData": [
+    {
+      "label": "Dimension or category label",
+      "value": 4,
+      "unit": "Sources"
+    }
+  ]
+}
 
-  return withRetry(async () => {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction:
-          'You are an executive strategy advisor distilling multi-source research into crisp decision-ready guidance.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            executiveSummary: { type: Type.STRING },
-            headlineStats: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  label: { type: Type.STRING },
-                  value: { type: Type.STRING },
-                  deltaOrContext: { type: Type.STRING },
-                },
-                required: ['label', 'value', 'deltaOrContext'],
-              },
-            },
-            strategicRecommendations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  horizon: { type: Type.STRING },
-                  action: { type: Type.STRING },
-                  rationale: { type: Type.STRING },
-                },
-                required: ['horizon', 'action', 'rationale'],
-              },
-            },
-            chartData: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  label: { type: Type.STRING },
-                  value: { type: Type.NUMBER },
-                  unit: { type: Type.STRING },
-                },
-                required: ['label', 'value', 'unit'],
-              },
-            },
-          },
-          required: ['executiveSummary', 'headlineStats', 'strategicRecommendations', 'chartData'],
-        },
-      },
-    });
+Rules:
+- headlineStats: exactly 4 grounded indicators using strictly real figures from Verified Metrics or verified counts (never invent statistics).
+- strategicRecommendations: exactly 3 recommendations spanning 'Immediate', 'Near-Term', and 'Long-Term'.
+- chartData: 4 to 6 numeric data points suitable for a horizontal comparison chart derived strictly from verified research coverage or comparable metrics sharing the same unit.`;
 
-    const parsed = parseJsonSafe<BriefingOutput>(
-      response.text,
-      'Executive briefing stage failed to parse.'
-    );
-    return {
-      executiveSummary: parsed.executiveSummary ?? '',
-      headlineStats: (parsed.headlineStats ?? []).slice(0, 4),
-      strategicRecommendations: (parsed.strategicRecommendations ?? []).map((r) => ({
-        ...r,
-        horizon:
-          r.horizon === 'Immediate' || r.horizon === 'Near-Term' || r.horizon === 'Long-Term'
-            ? r.horizon
-            : 'Near-Term',
-      })),
-      chartData: parsed.chartData ?? [],
-    };
+  const parsed = await generateStructuredJson<BriefingOutput>({
+    systemInstruction:
+      'You are an executive strategy advisor distilling multi-source research into crisp decision-ready guidance without inventing statistics.',
+    prompt,
+    fallbackMsg: 'Executive briefing stage failed to parse.',
   });
+
+  return {
+    executiveSummary: parsed.executiveSummary ?? '',
+    headlineStats: (parsed.headlineStats ?? []).slice(0, 4),
+    strategicRecommendations: (parsed.strategicRecommendations ?? []).map((r) => ({
+      ...r,
+      horizon:
+        r.horizon === 'Immediate' || r.horizon === 'Near-Term' || r.horizon === 'Long-Term'
+          ? r.horizon
+          : 'Near-Term',
+    })),
+    chartData: (parsed.chartData ?? []).map((pt) => ({
+      label: pt.label,
+      value: typeof pt.value === 'number' && !Number.isNaN(pt.value) ? pt.value : 0,
+      unit: pt.unit || 'Units',
+    })),
+  };
 }
 
 export interface ChatResearchContext {
@@ -900,19 +704,19 @@ export interface ChatResearchContext {
   synthesisSummary?: string;
 }
 
-const PERSONA_INSTRUCTIONS: Record<ChatPersona, { model: string; rolePrompt: string }> = {
+const PERSONA_INSTRUCTIONS: Record<ChatPersona, { rolePrompt: string; temperature: number }> = {
   strategist: {
-    model: 'gemini-4-hydrogen',
+    temperature: 0.25,
     rolePrompt:
       'You are the Meridian Senior Market Strategist. Focus on competitive positioning, market sizing, unit economics, entry strategy, and growth catalysts. Cite sources using [1], [2] notation when present in context.',
   },
   auditor: {
-    model: 'gemini-4-hydrogen',
+    temperature: 0.15,
     rolePrompt:
       'You are the Meridian Policy & Risk Auditor. Scrutinize regulatory dependencies, source credibility, conflicting figures, public data gaps, and execution risks. Always flag uncorroborated assumptions clearly.',
   },
   briefer: {
-    model: 'gemini-3.5-flash-lite',
+    temperature: 0.2,
     rolePrompt:
       'You are the Meridian Executive Briefer. Deliver crisp, fast, board-ready answers with scannable bullet points, key figures upfront, and direct recommendations. Keep responses tight and actionable.',
   },
@@ -925,7 +729,6 @@ export async function streamResearchChat(params: {
   researchContext?: ChatResearchContext;
   onChunk: (text: string) => void;
 }): Promise<void> {
-  const ai = getAiClient();
   const cfg = PERSONA_INSTRUCTIONS[params.persona] ?? PERSONA_INSTRUCTIONS.strategist;
 
   const contextBlock = params.researchContext
@@ -936,7 +739,7 @@ ${params.researchContext.executiveSummary ? `- Executive Summary: ${params.resea
 ${params.researchContext.metricsSummary ? `- Key Metrics:\n${params.researchContext.metricsSummary}` : ''}
 ${params.researchContext.synthesisSummary ? `- Synthesis:\n${params.researchContext.synthesisSummary}` : ''}
 ${params.researchContext.sourcesSummary ? `- Grounded Sources:\n${params.researchContext.sourcesSummary}` : ''}`
-    : '\n\nNo active research dossier is loaded yet. Answer general market intelligence and research methodology questions helpfully and suggest running the 6-stage pipeline when live data is needed.';
+    : '\n\nNo active research dossier is loaded yet. Answer general market intelligence and research methodology questions helpfully and suggest running the 6-stage pipeline when live web data is needed.';
 
   const systemInstruction = `${cfg.rolePrompt}${contextBlock}\n\nKeep answers factual, well-structured, and free of filler.`;
 
@@ -944,39 +747,25 @@ ${params.researchContext.sourcesSummary ? `- Grounded Sources:\n${params.researc
     .filter((m) => m.text && m.text.trim().length > 0)
     .slice(-16)
     .map((m) => ({
-      role: m.role === 'user' ? ('user' as const) : ('model' as const),
-      parts: [{ text: m.text }],
+      role: m.role === 'user' ? ('user' as const) : ('assistant' as const),
+      content: m.text,
     }));
 
-  const chat = ai.chats.create({
-    model: cfg.model,
+  await streamChatCompletion({
+    systemInstruction,
     history: validHistory,
-    config: {
-      systemInstruction,
-      ...(cfg.model === 'gemini-4-hydrogen'
-        ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-        : {}),
-    },
+    message: params.message,
+    temperature: cfg.temperature,
+    onChunk: params.onChunk,
   });
-
-  try {
-    const stream = await chat.sendMessageStream({ message: params.message });
-    for await (const chunk of stream) {
-      if (chunk.text) {
-        params.onChunk(chunk.text);
-      }
-    }
-  } catch (err) {
-    throw mapGeminiError(err);
-  }
 }
 
 function buildMonthSlots(timeframe: TrendTimeframe): { period: string; isoMonth: string }[] {
   const count = timeframe === '6M' ? 6 : timeframe === '24M' ? 24 : 12;
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  // Anchor ending at Dec 2026 to align with current environment date (2026-12)
-  const endYear = 2026;
-  const endMonthIndex = 11; // Dec (0-based)
+  const now = new Date();
+  const endYear = now.getUTCFullYear();
+  const endMonthIndex = now.getUTCMonth();
   const slots: { period: string; isoMonth: string }[] = [];
 
   for (let offset = count - 1; offset >= 0; offset--) {
@@ -1001,7 +790,6 @@ export async function runTrendAnalysis(params: {
   verification?: VerificationOutput;
   synthesis?: SynthesisOutput;
 }): Promise<TrendAnalysisOutput> {
-  const ai = getAiClient();
   const marketLabel = params.market || 'Global';
   const slots = buildMonthSlots(params.timeframe);
   const cleanedCustom = (params.customKeywords ?? [])
@@ -1031,122 +819,103 @@ export async function runTrendAnalysis(params: {
     );
   }
 
-  // Step 1: Grounded search for search interest, adoption milestones, and temporal catalysts
-  const searchResponse = await withRetry(async () => {
-    return ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Analyze recent search interest, industry demand cycles, news volume surges, and product/policy inflection timelines for "${params.topic}" in "${marketLabel}" over the ${slots[0].period} to ${slots[slots.length - 1].period} window (${params.timeframe}).
-${cleanedCustom.length > 0 ? `Focus specifically on these tracked keywords: ${cleanedCustom.join(', ')}.` : 'Identify the 4 highest-signal search keywords or sub-topics (brand, category, policy, infrastructure/product).'}
-${sessionContextParts.length > 0 ? `\nExisting Research Context:\n${sessionContextParts.join('\n')}` : ''}
+  // Step 1: Real web search via Tavily for demand momentum, search trends, and dated inflection milestones
+  const keywordHint = cleanedCustom.length > 0 ? cleanedCustom.join(' ') : '';
+  const trendQueries = [
+    `${params.topic} ${marketLabel} market growth trends demand 2025 2026 ${keywordHint}`.trim(),
+    `${params.topic} ${marketLabel} policy announcements launches milestones ${keywordHint}`.trim(),
+  ];
 
-Summarize month-by-month demand momentum, seasonal or policy-driven search volume spikes, and specific dated catalyst events observed in live web search results.`,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    });
-  });
+  const tavilyBatches = await Promise.all(
+    trendQueries.map((q) =>
+      searchTavily({
+        query: q,
+        maxResults: 5,
+        searchDepth: 'basic',
+      })
+    )
+  );
 
-  const groundingText = (searchResponse.text ?? '').trim();
-  const rawChunks = searchResponse.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+  const flatResults = tavilyBatches.flat();
   const sourceMap = new Map<string, TrendSourceRef>();
-  for (const chunk of rawChunks) {
-    const uri = chunk.web?.uri?.trim();
-    const title = chunk.web?.title?.trim() || 'Market Signal Source';
-    if (!uri) continue;
-    const domain = extractDomain(uri, title);
-    if (!sourceMap.has(domain)) {
-      sourceMap.set(domain, {
-        title: title === domain ? `${domain} — Trend Grounding` : title,
-        url: uri,
-        domain,
+  for (const item of flatResults) {
+    if (!sourceMap.has(item.domain)) {
+      sourceMap.set(item.domain, {
+        title: item.title || `${item.domain} — Trend Reference`,
+        url: item.url,
+        domain: item.domain,
       });
     }
   }
   const sources = Array.from(sourceMap.values()).slice(0, 8);
 
-  // Step 2: Structured JSON synthesis into normalized 0-100 Search Volume Index & Momentum series
-  const structuringPrompt = `Construct a structured time-series keyword momentum & search volume index dataset for "${params.topic}" in "${marketLabel}" across the exact ${slots.length} monthly periods listed below.
+  const tavilySignals = flatResults
+    .slice(0, 10)
+    .map(
+      (r, idx) =>
+        `[${idx + 1}] ${r.title} (${r.domain}${r.publishedDate ? `, ${r.publishedDate}` : ''}): ${r.content.slice(0, 320)}`
+    )
+    .join('\n\n');
 
-Exact Periods (in chronological order — preserve exact period & isoMonth strings):
+  // Step 2: Structured time-series construction via Groq
+  const structuringPrompt = `Construct a structured time-series keyword momentum & search volume index JSON dataset for "${params.topic}" in "${marketLabel}" across the exact ${slots.length} monthly periods listed below.
+
+Exact Periods (chronological order — preserve exact period and isoMonth strings):
 ${slots.map((s) => `${s.isoMonth} (${s.period})`).join(', ')}
 
 ${cleanedCustom.length > 0 ? `Tracked Keywords (use these exact keywords in order as kw1..kw${cleanedCustom.length}): ${cleanedCustom.join(', ')}` : 'Select 4 distinct, concrete, high-signal market keywords relevant to this topic and geography for kw1..kw4.'}
 
-Grounded Search Signals:
-${groundingText}
+Tavily Web Search Signals:
+${tavilySignals || 'Use dossier signals below.'}
 ${sessionContextParts.length > 0 ? `\nDossier Signals:\n${sessionContextParts.join('\n')}` : ''}
 
+Return a JSON object with this exact shape:
+{
+  "methodologyNote": "1-2 transparent sentences explaining the 0-100 normalized search volume index derived from Tavily web signals and milestone timelines.",
+  "keywordLabels": ["Keyword 1", "Keyword 2", "Keyword 3", "Keyword 4"],
+  "points": [
+    {
+      "period": "${slots[0].period}",
+      "isoMonth": "${slots[0].isoMonth}",
+      "kw1": 45,
+      "kw2": 38,
+      "kw3": 52,
+      "kw4": 30,
+      "catalystNote": "Optional brief event note ONLY on 2-4 inflection months"
+    }
+  ],
+  "keyInflections": [
+    {
+      "period": "Month YYYY",
+      "keyword": "Matching keyword",
+      "event": "Concise description of catalyst observed in Tavily sources"
+    }
+  ]
+}
+
 Rules:
-- Each keyword series (kw1..kw4) uses a normalized 0 to 100 Search Volume Index (100 = peak relative search attention within the window).
-- Ensure realistic temporal variation grounded in the catalyst dates, policy announcements, and seasonal demand described above—never output flat lines.
-- Include brief catalystNote strings ONLY on the 2-4 periods where notable announcements, launches, or policy shifts occurred.
-- Keep methodologyNote to 1-2 transparent sentences explaining the grounded 0-100 normalized search volume index.`;
+- points must contain ALL ${slots.length} exact periods listed above.
+- Each keyword index (kw1..kw4) is an integer 0 to 100 (100 = peak relative attention in the window).
+- Include catalystNote ONLY on 2-4 months with notable announcements, launches, or policy events found in the sources.`;
 
-  const structured = await withRetry(async () => {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: structuringPrompt,
-      config: {
-        systemInstruction:
-          'You are a quantitative market intelligence analyst specializing in temporal search demand indexing and keyword momentum.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            methodologyNote: { type: Type.STRING },
-            keywordLabels: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            points: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  period: { type: Type.STRING },
-                  isoMonth: { type: Type.STRING },
-                  kw1: { type: Type.INTEGER },
-                  kw2: { type: Type.INTEGER },
-                  kw3: { type: Type.INTEGER },
-                  kw4: { type: Type.INTEGER },
-                  catalystNote: { type: Type.STRING },
-                },
-                required: ['period', 'isoMonth', 'kw1', 'kw2', 'kw3', 'kw4'],
-              },
-            },
-            keyInflections: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  period: { type: Type.STRING },
-                  keyword: { type: Type.STRING },
-                  event: { type: Type.STRING },
-                },
-                required: ['period', 'keyword', 'event'],
-              },
-            },
-          },
-          required: ['methodologyNote', 'keywordLabels', 'points', 'keyInflections'],
-        },
-      },
-    });
-
-    return parseJsonSafe<{
-      methodologyNote: string;
-      keywordLabels: string[];
-      points: {
-        period: string;
-        isoMonth: string;
-        kw1: number;
-        kw2: number;
-        kw3: number;
-        kw4: number;
-        catalystNote?: string;
-      }[];
-      keyInflections: { period: string; keyword: string; event: string }[];
-    }>(response.text, 'Trend analysis returned an unreadable structure.');
+  const structured = await generateStructuredJson<{
+    methodologyNote: string;
+    keywordLabels: string[];
+    points: {
+      period: string;
+      isoMonth: string;
+      kw1: number;
+      kw2: number;
+      kw3: number;
+      kw4: number;
+      catalystNote?: string;
+    }[];
+    keyInflections: { period: string; keyword: string; event: string }[];
+  }>({
+    systemInstruction:
+      'You are a quantitative market intelligence analyst specializing in temporal search demand indexing and keyword momentum grounded in Tavily web search results.',
+    prompt: structuringPrompt,
+    fallbackMsg: 'Trend analysis returned an unreadable structure.',
   });
 
   const activeKeywordNames =
@@ -1162,7 +931,6 @@ Rules:
 
   const kwKeys: ('kw1' | 'kw2' | 'kw3' | 'kw4')[] = ['kw1', 'kw2', 'kw3', 'kw4'];
 
-  // Reconcile points cleanly with exact slot count and compute compositeVolumeIndex + momentumScore mathematically
   const rawPoints = structured.points ?? [];
   const series: TrendDataPoint[] = slots.map((slot, i) => {
     const matched = rawPoints.find((p) => p.isoMonth === slot.isoMonth) ?? rawPoints[i];
@@ -1186,7 +954,6 @@ Rules:
     return row;
   });
 
-  // Compute period-over-period rolling momentum score (-50 to +100 scaled cleanly as % velocity vs trailing baseline)
   for (let i = 0; i < series.length; i++) {
     if (i === 0) {
       series[i].momentumScore = 0;
@@ -1245,12 +1012,10 @@ Rules:
     generatedAt: new Date().toISOString(),
     methodologyNote:
       structured.methodologyNote ||
-      'Normalized 0–100 relative search volume index synthesized from live web search grounding signals and milestone timelines.',
+      'Normalized 0–100 relative search volume index synthesized from Tavily web search signals and milestone timelines.',
     keywords,
     series,
     keyInflections: (structured.keyInflections ?? []).slice(0, 6),
     sources,
   };
 }
-
-

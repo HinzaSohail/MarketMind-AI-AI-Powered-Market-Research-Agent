@@ -32,7 +32,7 @@ interface PipelineBoardProps {
 
 const STAGE_OUTPUT_PREVIEWS: Record<StageId, string> = {
   planner: 'Generates 5–6 analytical sub-questions and 6–8 targeted search queries tailored to the market.',
-  web_research: 'Runs live grounded Google Search queries to gather verifiable URLs, filings, and market data.',
+  web_research: 'Runs live Tavily web search queries to gather verifiable URLs, filings, and market data.',
   verification: 'Extracts quantitative figures with units and timeframes, and audits factual claim reliability.',
   synthesis: 'Maps demand drivers, structural barriers, policy catalysts, and leading market participants.',
   drafting: 'Composes 5 structured report sections with comparative tables and inline source citations.',
@@ -490,7 +490,7 @@ export function PipelineBoard({
                       }`}
                     >
                       {st.status === 'running'
-                        ? 'Processing stage with live grounding...'
+                        ? 'Processing stage with live search & Groq analysis...'
                         : st.summary || stage.description}
                     </p>
                   </div>

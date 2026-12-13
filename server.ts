@@ -36,9 +36,22 @@ const app = express();
 app.use(express.json({ limit: '4mb' }));
 
 app.get('/api/health', (_req, res) => {
+  const hasGroqKey = Boolean(
+    process.env.GROQ_API_KEY &&
+      process.env.GROQ_API_KEY.trim() !== '' &&
+      process.env.GROQ_API_KEY !== 'MY_GROQ_API_KEY'
+  );
+  const hasTavilyKey = Boolean(
+    process.env.TAVILY_API_KEY &&
+      process.env.TAVILY_API_KEY.trim() !== '' &&
+      process.env.TAVILY_API_KEY !== 'MY_TAVILY_API_KEY'
+  );
   res.json({
     ok: true,
-    hasApiKey: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+    hasGroqKey,
+    hasTavilyKey,
+    hasApiKey: hasGroqKey && hasTavilyKey,
+    groqModel: process.env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
   });
 });
 
