@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Research",
+  "description": "Six-stage market intelligence and live web research pipeline studio powered by real-time search grounding and structured synthesis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
